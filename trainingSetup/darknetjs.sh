@@ -103,6 +103,7 @@ FULL_WEIGHTS=""
 OLD_CLASS_COUNT=0
 BASELINE_DIR=""
 CLEAR_FLAG=""
+FREEZE=0
 
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -146,6 +147,10 @@ while [ "$#" -gt 0 ]; do
             CLEAN=1
             shift
             ;;
+        --freeze)
+            FREEZE=1
+            shift
+            ;;
         -h|--help)
             echo "Usage: ./darknetjs.sh --image_folder <location> --job_name <name> \[optional parameters\] \[YOLO config parameters\]"
             echo ""
@@ -156,6 +161,7 @@ while [ "$#" -gt 0 ]; do
             echo "Optional:"
             echo "  --noshutdown     Do not shelve the instance when done."
             echo "  --clean          Remove local and remote job folders"
+            echo "  --freeze         Freeze backbone layers during fine-tuning (requires --weights)."
             echo ""
             echo "Darknet command-line parameters (optional):"
             echo "  --config         YOLO config. Default: yolov3-darknet53."
@@ -253,7 +259,7 @@ fi
 echo "Image folder: $RESULTS"
 echo "Job name: $NAME"
 # echo "Darknet parameters:" --config "$CONFIG" "$IOU" "$CONF" --split "$SPLIT"
-echo "Darknet parameters:" --config "$CONFIG" "${WEIGHTS_ARGS[@]}" "${BASE_LABELS_ARGS[@]}" "$IOU" "$CONF" --split "$SPLIT"
+echo "Darknet parameters:" --config "$CONFIG" "${WEIGHTS_ARGS[@]}" "${BASE_LABELS_ARGS[@]}" "$IOU" "$CONF" --split "$SPLIT" ${FREEZE:--freeze}
 
 echo "Training parameters:" "$@"
 
@@ -281,7 +287,7 @@ touch "$PARAMS_LOG"
 echo "Image folder: $RESULTS" >> "$PARAMS_LOG"
 echo "Job name: $NAME"  >> "$PARAMS_LOG"
 # echo "Darknet parameters:" --config "$CONFIG" "$IOU" "$CONF" --split "$SPLIT" >> "$PARAMS_LOG"
-echo "Darknet parameters:" --config "$CONFIG" "${WEIGHTS_ARGS[@]}" "${BASE_LABELS_ARGS[@]}" "$IOU" "$CONF" --split "$SPLIT" >> "$PARAMS_LOG"
+echo "Darknet parameters:" --config "$CONFIG" "${WEIGHTS_ARGS[@]}" "${BASE_LABELS_ARGS[@]}" "$IOU" "$CONF" --split "$SPLIT" ${FREEZE:+--freeze} >> "$PARAMS_LOG"
 echo "Training parameters:" "$@" >> "$PARAMS_LOG"
 
 echo "INFO: Download $RESULTS/images.zip from Google Drive..."
@@ -443,10 +449,38 @@ if [ -n "$WEIGHTS" ] && [ "$OLD_CLASS_COUNT" -gt 0 ] && [ "$YOLO_CLASSES" -ne "$
   echo "INFO: Using backbone weights (detection head randomly initialized)" >> "$PARAMS_LOG"
 fi
 
-# echo darknet train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CONF $IOU
-echo darknet train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CLEAR_FLAG $CONF $IOU
-# nohup $DARKNET detector train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CONF $IOU </dev/null >$TRAIN_LOG 2>&1 &
-nohup $DARKNET detector train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CLEAR_FLAG $CONF $IOU </dev/null >$TRAIN_LOG 2>&1 &
+# Determine whether to freeze backbone layers during training.
+# -freeze N tells darknet to lock the first N layers (based on the config you select, the no. of the first N layers will be specific to the config):
+#   forward pass still runs through them (activations used by neck/head),
+#   but their weights receive no gradient updates.
+#
+# Same classes during fine-tuning (full weights loaded): backbone is pretrained; freezing prevents
+#   backbone features from drifting (maybe good when the new dataset is small?)
+#
+# New classes during fine-tuning (backbone-only weights loaded after darknet partial): neck+head are
+#   randomly initialized; (freezing the backbone might prevent their random gradients from
+#   corrupting pretrained backbone features at the start of training)
+#
+# --freeze can be optionally used during fine-tuning, for cases when labels remain the same as earlier or you
+# append new
+FREEZE_FLAG=""
+if [ "$FREEZE" = "1" ]; then
+  if [ -z "$WEIGHTS" ]; then
+    echo "ERROR: --freeze requires --weights (only meaningful when fine-tuning from a pretrained model)."
+    exit 1
+  fi
+  N=$(backbone_layers "$CONFIG")
+  if [ -z "$N" ]; then
+    echo "ERROR: --freeze not supported for config '$CONFIG' — backbone layer count unknown."
+    exit 1
+  fi
+  FREEZE_FLAG="-freeze $N"
+  echo "INFO: Backbone frozen (first $N layers) — neck and head will be trained, backbone weights locked."
+  echo "INFO: Backbone frozen (-freeze $N layers, backbone weights locked)" >> "$PARAMS_LOG"
+fi
+
+echo darknet train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CLEAR_FLAG $FREEZE_FLAG $CONF $IOU
+nohup $DARKNET detector train "$TRAIN_CONFIG" "$YOLO_CONFIG" "$YOLO_INIT_WEIGHTS" -dont_show -map -random -nocolour $CLEAR_FLAG $FREEZE_FLAG $CONF $IOU </dev/null >$TRAIN_LOG 2>&1 &
 
 if [ "$SHUTDOWN" -eq 1 ]; then
   rm -f $HOME/.noshutdown

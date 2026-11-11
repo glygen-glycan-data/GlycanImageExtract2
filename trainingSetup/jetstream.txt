@@ -33,7 +33,10 @@
 * Training 
   - ssh exouser@IP-address
     Note: Before starting the training step below, explore the hyperparameters and arguments help
-    statements in darknetjs.sh. If fine-tuning, arguments like '--weights' and '--base_labels' might be necessary depending on the training data.
+    statements in darknetjs.sh. 
+    If fine-tuning, arguments like '--weights' and '--base_labels' might be necessary depending on the training data.
+    Optional arguments like '--freeze' also might be helpful while fine-tuning.
+
     You can run multiple jobs serially (all jobs should have a unique name) using darknetjs-many.sh, below command 
     is meant to run a single job and shelve the instance after job completion.
     Results will be populated in the google drive location yoy provided.
