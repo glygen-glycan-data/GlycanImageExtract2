@@ -6,8 +6,9 @@ from .glycanannotator import Config
 from .model_evaluator import GlycanCompare
 from .object_filters import ObjectFilter, MinConfidence
 
-from collections import defaultdict
+from collections import defaultdict, deque
 import sys
+import math
 
 class Glycan_Base(Finder):
     finder_class = 'Glycan_Semantics'
@@ -133,7 +134,7 @@ class Figure_Postprocessor(Finder):
         self.set_results(obj, accepted, rejected)
 
 class GlycanModifierFilter(ObjectFilter):
-    def recompute_iupac(glycan):
+    def recompute_iupac(self, glycan):
         glycan.unset('IUPAC')
         glycan.unset('composition_str')
         glycan.reset_glycan_errors()
@@ -179,7 +180,125 @@ class GlycanOrientationFilter(GlycanModifierFilter):
                             # and call self.recompute_iupac(glycan) to 
                             # update all derived results.
                             glycan.set('orientation',maxor)
-        
+class LinkGeometryHelper():
+    '''
+    Shared geometry helper for bond-angle-to-carbon mapping and glycan classification.
+
+    Owns:
+      - Orientation-dependent angle-to-carbon maps (BT/TB/RL/LR)
+      - Nearest-carbon matching with configurable tolerance
+      - Per-glycan special/standard classification (_classify_glycan)
+
+    max_angle_distance: tolerance in degrees for nearest-angle matching
+        (default 22.5 = half of the 45-degree step between entries).
+
+    Straight carbons (C2, C4, C8) require the angle to fall within max_angle_distance.
+    Diagonal carbons (C3, C6) absorb any remaining angle not claimed by a straight carbon.
+    '''
+
+    # degree --> notation (these are orientation dependent)
+    _ANGLE_TO_CARBON = {
+        'RL': [(270, 2), (225, 3), (180, 4), (135, 6), (90, 8)],
+        'LR': [(90, 2), (45, 3), (0, 4), (315, 6), (270, 8)],
+        'BT': [(180, 2), (135, 3), (90, 4), (45, 6), (0, 8)],
+        'TB': [(0, 2), (315, 3), (270, 4), (225, 6), (180, 8)],
+    }
+
+    def __init__(self, max_angle_distance=22.5):
+        self.max_angle_distance = max_angle_distance
+
+    def _get_angle_map(self, glycan):
+        orientation = glycan.get('orientation', 'BT')
+        return self._ANGLE_TO_CARBON[orientation]
+
+    def _bond_angle(self, parent_mono, child_mono):
+        px, py = parent_mono.center()
+        cx, cy = child_mono.center()
+        dx, dy = cx - px, cy - py
+        return math.degrees(math.atan2(-dy, dx)) % 360
+
+    def _angular_distance(self, a, b):
+        diff = abs(a - b) % 360
+        return min(diff, 360 - diff)
+
+    def _nearest_carbon(self, angle_deg, angle_map):
+        # Straight/perpendicular carbons (C2, C4, C8) are mostly drawn consistently along
+        # page axes, so a tight tolerance value to accomodate slight
+        # deviations is appropriate (i.e max_angle_distance)
+        for center, carbon in angle_map:
+            if carbon in (2, 4, 8):
+                if self._angular_distance(angle_deg, center) <= self.max_angle_distance:
+                    return carbon
+        # Diagonal carbons (C3, C6) are drawn loosely across manuscripts.
+        # Anything not claimed by a straight carbon goes to the nearest diagonal.
+        diagonals = [(center, carbon) for center, carbon in angle_map if carbon in (3, 6)]
+        if not diagonals:
+            return None
+        return min(diagonals, key=lambda x: self._angular_distance(angle_deg, x[0]))[1]
+
+    # -----------Glycan classification methods----------------
+    def _check_core_fuc(self, glycan, root_id, mono_map):
+        angle_map = self._get_angle_map(glycan)
+        root_mono = mono_map.get(root_id)
+        if root_mono is None:
+            return False
+        for link in glycan.mono_links(root_id):
+            child_mono = mono_map.get(link.to_id())
+            if child_mono is None or child_mono.symbol() != 'Fuc':
+                continue
+            bond_angle = link.get('bond_angle')
+            if bond_angle is None:
+                bond_angle = self._bond_angle(root_mono, child_mono)
+            carbon = self._nearest_carbon(bond_angle, angle_map)
+            if carbon in (3, 6):
+                return True
+        return False
+
+    @staticmethod
+    def _is_special_carbon(symbol, carbon):
+        '''Returns True if this antenna mono + carbon combination is geometrically special.'''
+        if symbol == 'GlcNAc':
+            return carbon in (2, 8)
+        if symbol in ('NeuAc', 'NeuGc'):
+            return carbon in (3, 6)
+        return False
+
+    def _check_antenna(self, glycan, root_id, mono_map):
+        angle_map = self._get_angle_map(glycan)
+        antenna_base_id = None
+        for mid in glycan.iter_bfs(root_id):
+            if mid != root_id and len(glycan.mono_links(mid)) > 1:
+                antenna_base_id = mid
+                break
+        if antenna_base_id is None:
+            return False
+        queue = deque([antenna_base_id])
+        visited = {root_id, antenna_base_id}
+        while queue:
+            parent_id = queue.popleft()
+            parent_mono = mono_map.get(parent_id)
+            for link in glycan.mono_links(parent_id):
+                child_id = link.to_id()
+                if child_id in visited:
+                    continue
+                visited.add(child_id)
+                child_mono = mono_map.get(child_id)
+                if parent_mono is not None and child_mono is not None:
+                    bond_angle = link.get('bond_angle')
+                    if bond_angle is None:
+                        bond_angle = self._bond_angle(parent_mono, child_mono)
+                    carbon = self._nearest_carbon(bond_angle, angle_map)
+                    if carbon is not None and self._is_special_carbon(child_mono.symbol(), carbon):
+                        return True
+                queue.append(child_id)
+        return False
+
+    def _classify_glycan(self, glycan, root_id, mono_map):
+        if self._check_core_fuc(glycan, root_id, mono_map):
+            return 'special'
+        if self._check_antenna(glycan, root_id, mono_map):
+            return 'special'
+        return 'standard'
         return glycans, []
 
 class GlycanMinConfidence(Figure_Postprocessor):
@@ -187,4 +306,42 @@ class GlycanMinConfidence(Figure_Postprocessor):
 
 class GlycanOrientation(Figure_Postprocessor):
     filters = [ GlycanOrientationFilter(mode="ERROR") ]
+
+class GlycanClassifier(Figure_Postprocessor):
+    '''
+    Figure_Postprocessor that classifies each glycan in a figure as
+    'special' or 'standard' using bond-angle geometry (determined while working on glycan steps), 
+    then stores the counts on the figure semantics. No IUPAC modification is performed.
+
+    Classification rules (same as GlycanAnnotationFilter):
+      Core Fuc (direct child of root) at diagonal (C3/C6)  --> special
+      Antenna GlcNAc at perpendicular (C2/C8)              --> special
+      Antenna NeuAc / NeuGc at diagonal (C3/C6)            --> special
+      All other glycans                                    --> standard
+
+    Per-glycan: glycan.set('glycan_type', 'special' or 'standard')
+    Per-figure: figure_semantics.set('special_glycan_count', N)
+                figure_semantics.set('standard_glycan_count', M)
+    '''
+
+    def __init__(self, max_angle_distance=22.5, **kwargs):
+        super().__init__(**kwargs)
+        self._geometry = LinkGeometryHelper(max_angle_distance=max_angle_distance)
+
+    def find_objects(self, figure_semantics):
+        special = 0
+        standard = 0
+        for glycan in figure_semantics.glycans():
+            if glycan.has_glycan_errors() or not glycan.get('IUPAC') or not glycan.has_root():
+                continue
+            root_id = glycan.root().mono_id()
+            mono_map = {m.id(): m for m in glycan.monos()}
+            glycan_type = self._geometry._classify_glycan(glycan, root_id, mono_map)
+            glycan.set('glycan_type', glycan_type)
+            if glycan_type == 'special':
+                special += 1
+            else:
+                standard += 1
+        figure_semantics.set('special_glycan_count', special)
+        figure_semantics.set('standard_glycan_count', standard)
 

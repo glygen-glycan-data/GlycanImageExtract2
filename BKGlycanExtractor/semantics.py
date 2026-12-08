@@ -881,7 +881,29 @@ class GlycanSemantics(ImageSemantics):
                 if neighbor not in visited:
                     self.add_link(node, neighbor, **link_info) 
                     queue.append(neighbor)
-               
+    def iter_bfs(self, start_id):
+        queue = deque([start_id])
+        visited = set()
+        while queue:
+            mid = queue.popleft()
+            if mid in visited:
+                continue
+            visited.add(mid)
+            yield mid
+            for link in self.mono_links(mid):
+                queue.append(link.to_id())
+
+    def iter_dfs(self, start_id, visited=None):
+        if visited is None:
+            visited = set()
+        for link in self.mono_links(start_id):
+            child_id = link.to_id()
+            if child_id in visited:
+                continue
+            visited.add(child_id)
+            yield self.mono(child_id), link
+            yield from self.iter_dfs(child_id, visited)
+
     # semantics writer
     def tojson(self):
         data = self.remove_binary_values(copy.deepcopy(self._semantics))
@@ -1043,8 +1065,12 @@ class GlycanSemantics(ImageSemantics):
         if not root:
             return None
 
-        # adds directed links in semantics
-        self.create_links()
+        # build directed links only if they don't exist yet;
+        # create_links() calls reset_all_links which clears all the directed links, including parent carbon bond
+        # annotations (if they exist, which were set by the annotation filter). So if links already exist, dont
+        # recompute the directed links - so that the IUPAC can have carbon numbers and anomers.
+        if not self.all_links():
+            self.create_links()
 
         root_id = root.mono_id()
         iupac = []
@@ -1122,10 +1148,20 @@ class GlycanSemantics(ImageSemantics):
             angle = math.atan2(cross, dot)
             if angle < 0:
                 angle += 2 * math.pi
-            cw_angles.append(angle)
+            cw_angles.append(math.degrees(angle))  # convert from radians to degree
 
         branch_strings = []
         for i,v in enumerate(filtered_adj):
+            link = self.find_link_info(u,v)
+            if link:
+                # bond_angle: pixel-space angle of the parent→child bond,
+                # same formula as LinkGeometryHelper._bond_angle() — inlined here to
+                # avoid a circular import with glycansemantics.py.
+                # 0°=right, 90°=up, 180°=left, 270°=down (image y-down coords).
+                vxy_i = adjxy[i]
+                abs_dx = vxy_i[0] - uxy[0]
+                abs_dy = vxy_i[1] - uxy[1]
+                link.set('bond_angle', math.degrees(math.atan2(-abs_dy, abs_dx)) % 360)
             branch_iupac = []
             self.generate_iupac(branch_iupac, adj, visited, u, v)  # Recurse for each child
 
@@ -1229,7 +1265,7 @@ class GlycanSemantics(ImageSemantics):
         # composition is based on accepted monos
         comp = self.composition()
         comp1 = defaultdict(int)
-        for m in re.split(r'\?[12]-\?[()]*',iupac):
+        for m in re.split(r'[ab?][12?]-[0-9?][()]*',iupac):
             comp1[m] += 1
 
         if comp != comp1:
