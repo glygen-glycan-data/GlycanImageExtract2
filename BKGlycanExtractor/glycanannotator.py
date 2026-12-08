@@ -50,6 +50,14 @@ class GlycanExtractorPipeline():
         assert stage in self.pipeline_stages, "Bad stage specification: "+stage
         self.steps[stage] = list(steps) if steps else []
 
+    def set_context(self, **kwargs):
+        # helps provide additional args to finders. By default finders do take additional
+        # key-value args, but GlycanAPIProcessor is one such finder which accepts config details
+        # as key-value pairs from GlycanImageExtractor.ini file via processjob currently
+        for stage in self.pipeline_stages:
+            for step in self.get_steps(stage):
+                step.set_context(**kwargs)
+
     # Shallow clone, finders should be stateless
     def clone(self):
         gep = GlycanExtractorPipeline()

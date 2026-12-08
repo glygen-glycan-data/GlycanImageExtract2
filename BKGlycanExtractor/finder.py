@@ -26,6 +26,9 @@ class Finder(object):
     def clear(self):
         return
 
+    def set_context(self, **kwargs):
+        pass
+
     def find_boxes(self, obj):
         raise NotImplementedError
 

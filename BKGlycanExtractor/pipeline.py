@@ -8,5 +8,6 @@ from . monosaccharideid import *
 from . glycanconnections import *
 from . rootmonofinding import *
 from . glycansemantics import *
+from . glycan_api_processor import GlycanAPIProcessor
 # from . glycanbuilding import *
 # from . glycansearch import *

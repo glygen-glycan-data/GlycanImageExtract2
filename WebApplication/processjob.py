@@ -1,4 +1,5 @@
 import fitz, sys, os, cv2,shutil, time, ntpath, json, base64, re, urllib.request
+sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from PIL import Image
 from hashlib import md5
@@ -7,8 +8,8 @@ from BKGlycanExtractor import ImageSearch
 from BKGlycanExtractor import Config_Manager, BoundingBox, PDFBoundingBox, CompareBoxes
 from BKGlycanExtractor import STANDARD_DPI, PDFHandler, PDFXRefImageFilter, PDFImageSizeFilter, PDFLargeImageSizeFilter
 from BKGlycanExtractor import PDFCreator
-from BKGlycanExtractor.glyomicsclient import GlyLookupClient, GlymageClient, SubsumptionClient
 from BKGlycanExtractor import PMCData, PMCTarFile, PMCFiles
+from BKGlycanExtractor.semantics import FigureSemantics
 
 import numpy as np
 from shutil import copyfile
@@ -60,12 +61,11 @@ class MultiImageJob:
         "image_source"      # either fitz or figcap - documents what method was used to find each image
     }
 
-    
-    def __init__(self, task_detail, config = {}, msg_queue = None):
+    def __init__(self, task_detail, config=None, msg_queue=None):
         self.task_detail = task_detail
         self.id = task_detail.get('id')
         self.msg_queue = msg_queue
-        self.config = config
+        self.config = config or {}
         self.original_file_name = task_detail.get('filename')
         self.submission_type = task_detail.get('submission_type')
 
@@ -102,16 +102,6 @@ class MultiImageJob:
         self.job_finished = False
         self.results = []
         self.document_metadata = {}    
-
-        # webservice clients
-        self.glylookup_client = GlyLookupClient(apiurl=self.config.get('glylookup_url'),
-                                    developer_email=self.config.get('dev_email'))
-
-        self.glymage_client = GlymageClient(apiurl=self.config.get('glymage_url'),
-                                    developer_email=self.config.get('dev_email'))
-
-        self.gnome_client = SubsumptionClient(apiurl=self.config.get('subsumption_url'),
-                                    developer_email=self.config.get('dev_email'))
 
         # default pipeline_name is mentioned in each subclass, but the configs file
         # can override the default pipelines (useful for testing).
@@ -245,8 +235,9 @@ class MultiImageJob:
             self.results = [json.dumps(result) for result in data] 
 
             # Write the updated data back to the JSON file
+            # Update: sort all the keys in the JSON document
             with open(self.json_filepath, 'w') as f:
-                json.dump(data, f, indent=2)
+                json.dump(data, f, indent=2, sort_keys=True)
             self.log_file.close()
             # print("-------->>>JOB COMPLETED", state)
 
@@ -295,122 +286,11 @@ class MultiImageJob:
         self.save_image(figure_semantics.image(), annotated_image_path)
         figure_semantics.set('annotated_image_path',annotated_image_path)
 
-    def set_glycan_info(self, figure_semantics):
-        
-        glycans = list(figure_semantics.glycans())
-
-        glylookup_seqs = []
-        glymage_jobs = []
-        
-        for idx, glycan in enumerate(glycans):
-            if glycan.has_glycan_errors():
-                glycan.unset("IUPAC") # ensure the logic for what to display is not confused
-            if glycan.get('composition_str',"") == "":
-                continue
-            elif glycan.get('IUPAC',"") == "":
-                glycan.set('linkexpl', 'Extracted structure using Composition.')
-                glymage_jobs.append((idx, 
-                    self.glymage_client.submit_glymage(
-                        seq=glycan.get('composition_str'), 
-                        orientation="RL",
-                    )
-                ))
-
-                gnomeurl = self.gnome_client.get_gnome_url(
-                    compositionstr=glycan.get('composition_str'))
-                glycan.set('gnomeurl', gnomeurl)
-
-            else:
-                # iupac exists
-                # build GlyLookup collection for batch - get accesson and wurcs from batch retrieve later
-                glylookup_seqs.append((idx, glycan.get('IUPAC')))
-
-        if glylookup_seqs:
-            for i, result in self.glylookup_client.getmany([t[1] for t in glylookup_seqs]):
-                glycan_idx = glylookup_seqs[i][0]
-                glycan = glycans[glycan_idx]
-
-                if result.get("accession"):
-                    glycan.set('accession', result['accession'])
-
-                    for sequence_type in result.get("sequences", []):
-                        if sequence_type['format'] == 'WURCS':
-                            glycan.set('WURCS', sequence_type['seq'])
-
-                    # build gnome_url using accession
-                    gnomeurl = self.gnome_client.get_gnome_url(acc=glycan.get('accession'))
-                    glycan.set('gnomeurl', gnomeurl)
-
-                    glycan.set('linkexpl', 'Extracted successfully using accession')
-                    glymage_jobs.append((glycan_idx, 
-                        self.glymage_client.submit_glymage(
-                            seq=glycan.get('IUPAC'), # need IUPAC even though we have accession
-                                                     # because IUPAC encodes branch order
-                            orientation=glycan.get('orientation',"RL"),
-                        )
-                    ))  
-                else:
-                    # submit iupac - for glymage and gnome
-                    glycan.set('linkexpl', 'Extracted structure using IUPAC.')
-                    glymage_jobs.append((glycan_idx, 
-                        self.glymage_client.submit_glymage(
-                            seq=glycan.get('IUPAC'), 
-                            orientation=glycan.get('orientation',"RL"),
-                        )
-                    ))
-
-                    # if no accession - gnome_url should be created using iupac
-                    try:
-                        gnomeurl = self.gnome_client.get_gnome_url(seq=glycan.get('IUPAC'))
-                        glycan.set('gnomeurl', gnomeurl)
-                    except Exception as e:
-                        sys.stderr.write(f"Warning: gnome subsumption failed for glycan {glycan_idx}: {e}\n")
-                        self.log_file.write(f"Warning: gnome subsumption failed for glycan {glycan_idx}: {e}\n")
-                        # glycan.set('gnomeurl', '')
-
-        # Retrieve Glymage, download and save the images to the correct folder
-        for j, result in self.glymage_client.retrieve_many(*[t[1] for t in glymage_jobs]):
-            glycan = glycans[glymage_jobs[j][0]]
-            glymage_error = ', '.join(map(str, result.get('error') or []))
-
-            glyImage_path = result.get('result')
-
-            
-            if glymage_error or not isinstance(glyImage_path, str) or not glyImage_path:
-                glycan.set('glymage_error', glymage_error)
-                glycan.set('glymage_status', result.get('status', 'ERROR'))
-                msg = f"Glymage failed for glycan {glymage_jobs[j][0]}: {glymage_error}"
-                print(msg, file=sys.stderr)
-                self.log_file.write(msg + "\n")
-                continue
-
-            try:
-                # so glyImage client returns [] - which needs TypeError to be caught in the exception, else the program crashes
-                rest, imgfilename = os.path.split(glyImage_path)
-
-                glymage_image = os.path.join(self.glymage_dir, imgfilename)
-
-                with open(glymage_image, 'wb') as wh:
-                    # build http url glymage_path - so that it can be downloaded from the webservice
-                    glyImage_url = urljoin(self.glymage_client.url(), glyImage_path.lstrip('/'))
-                    with urllib.request.urlopen(glyImage_url, timeout=30) as h:
-                        wh.write(h.read())
-                    glycan.set('glyImage', glymage_image)
-
-                    if not glycan.get('linkexpl'):
-                        glycan.set('linkexpl', 'Extracted structure.')
-
-            except (urllib.error.URLError, ValueError, OSError) as e:
-                err_msg = f"Failed to download glymage image"
-                glycan.set('glymage_error', err_msg)
-                glycan.set('glymage_status', 'DOWNLOAD_ERROR')
-
-                print(f'Job no: {j}, {err_msg}: {e}', file=sys.stderr)
-                self.log_file.write(msg + "\n")
-
-                # glycan.set('glyImage', '')
-
     def update_status(self,status,state=None):
+        if self.msg_queue is None:
+            if status:
+                print(status)
+            return
         msg = dict(id=self.id)
         if state is not None:
             msg['state'] = state
@@ -494,11 +374,9 @@ class MultiImageJob:
 
     def glycan_postprocessing(self,figure_semantics):
         """
-        Process all glycans in a figure, saving images and metadata.
+        Save glycan images and set per-glycan metadata.
+        GlyLookup/Glymage/GNOme are handled by GlycanAPIProcessor running as a pipeline postprocess step.
         """
-
-        # Batch request - GlyImage and GlyLookup and gnome for each figure
-        self.set_glycan_info(figure_semantics)
 
         basename = os.path.basename(figure_semantics.image_path()).rsplit('.', 1)[0]
 
@@ -538,6 +416,18 @@ class MultiImageJob:
             status_message = self._status_message(**kwargs)
             self.update_status(f"{status_message}, analyzed {index}/{nglycan} glycan(s)")
 
+    def _pipeline_config_kwargs(self):
+        return {
+            'glymage_dir': self.glymage_dir,
+            'job_id': self.id,
+            'webapp_dir': self.base_dir,
+            'log': self.log_file,
+            'glylookup_url': self.config.get('glylookup_url'),
+            'glymage_url': self.config.get('glymage_url'),
+            'subsumption_url': self.config.get('subsumption_url'),
+            'dev_email': self.config.get('dev_email'),
+        }
+
     def find_glycans(self, image_path, **kwargs):
         
         config = Config_Manager()
@@ -547,7 +437,10 @@ class MultiImageJob:
             if k in self.accepted_pipeline_args
         }
 
+        # creates a pipeline object, and post-processing step --> GlycanAPIProcessor (handles client API calls - computes 
+        # glymage, gnome, etc) and returns figure semnatics info.
         pipeline = config.get_pipeline(self.pipeline_name)
+        pipeline.set_context(**self._pipeline_config_kwargs()) # using set_context to provide config details and glymage_dir to GlycanAPIProcessor finder uisng key-values
         figure_semantics = pipeline.run(image_path, self.progress_callback, **pipeline_kwargs)
 
         # Sort bbox L->R for UI

@@ -19,6 +19,8 @@ from . compareboxes import CompareBoxes
 from . image_manager import Image_Manager
 from . pdfcreator import PDFCreator
 from . pmc_details import PMCData, PMCTarFile, PMCFiles
+from . glyomicsclient import GlyLookupClient, GlymageClient, SubsumptionClient
+from . glycan_api_processor import GlycanAPIProcessor
 
 
 # from . webapp_processjob import JobInstance
