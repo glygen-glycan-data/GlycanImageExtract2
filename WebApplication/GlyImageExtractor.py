@@ -275,7 +275,7 @@ class GlyImageExtractor(APIFramework):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp_path, "w", encoding="utf-8") as wh:
-                json.dump(result, wh, indent=2)
+                json.dump(result, wh, indent=2, sort_keys=True)
             
             os.replace(tmp_path, path)
             self.result_cache[resultid] = result
@@ -481,7 +481,7 @@ class GlyImageExtractor(APIFramework):
                     )
                     # Write back to same file
                     with open(json_file, 'w') as f:
-                        json.dump(json_data, f, indent=2)
+                        json.dump(json_data, f, indent=2, sort_keys=True)
                 
                     # Touch the annotated_pdf file so that we don't recreate it next time!
                     os.utime(annotated_pdf, None)
@@ -521,12 +521,12 @@ class GlyImageExtractor(APIFramework):
         # write the json file to disk
         abs_json_path = self.abspath(os.path.join("static/files/"+resid, "results.json"))
         with open(abs_json_path, 'w') as f:
-            json.dump(self.result_cache[resid],f,indent=2)
+            json.dump(self.result_cache[resid], f, indent=2, sort_keys=True)
 
         # make the method flexible to use result_cache is json is not avaibale??
         # Note: currently annotate_results uses the json dict written on disk for details
         # if you want to use this feature before the json files are written, the the result_cache will have to be accessed
-        if processor in ("PDFJob","PMIDSyntheticPDFJob", "SimpleImageSyntheticPDFJob", "SingleImageSyntheticPDFJob"):
+        if processor in ("PDFJob", "PMIDSyntheticPDFJob", "SimpleImageSyntheticPDFJob", "SingleImageSyntheticPDFJob", "ReprocessJob"):
             self.annotate_results(resultid=resid)
 
     document_metadata_keys = [

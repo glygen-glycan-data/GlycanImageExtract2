@@ -602,3 +602,211 @@ class SimpleImageSyntheticPDFJob(SingleImageSyntheticPDFJob):
     pdf_allow_upscale = False   # single glycan: don't stretch the image that is provided
     image_search_strategy = 'fitz'     # always fitz by default for synthetic pdf's - no one should be able to change it
 
+
+class ReprocessJob(MultiImageJob):
+    '''
+    Reprocesses glycans from an existing result JSON (use post-processing steps, no YOLO finders are involved)
+
+    Reads figure/glycan data from a previous job's result JSON, creates a new job and copies all
+    associated images into a new job directory, then re-runs GlyLookup and
+    Glymage (via GlycanAPIProcessor) and writes a new result JSON - in the designated new job_id location.
+    (Note: unlike Reanalyze task, which runs the entire pipeline including YOLO steps, has an opportunity
+    to analyze figures and extract glycans, etc, but for this class there are no YOLO steps, so copy all images from old job)
+
+    Accepts either old_job_id (resolved to result JSON automatically) or an explicit result_json_path.
+
+    Parameters
+    ----------
+    postprocess_steps: list of Figure_Postprocessor instances (e.g. LinkRepair, GlycanAnnotation).
+        GlycanAPIProcessor always runs on all glycans regardless of scope (glyomics client API's).
+
+    figure_ids: set of image_count ints (e.g. {1, 3}). Matches the integer image_count field (same number used in GIDs like G1.1).
+
+    glycan_ids: set of GID strings (e.g. {"G1.1", "G3.5"}). Union with figure_ids if both provided.
+    '''
+
+    # Keys used only to route/resolve the old job — excluded from submission_detail in output JSON.
+    _INTERNAL_TASK_KEYS = {'old_job_id', 'result_json_path'}
+
+    def __init__(self, task_detail, config={}, msg_queue=None, postprocess_steps=None,
+                 figure_ids=None, glycan_ids=None):
+        if not task_detail.get('id'):
+            task_detail['id'] = APIFramework.makeid(None, random=True, length=10)
+
+        # Resolve old job paths before super().__init__() so we can populate filename.
+        base_dir = os.path.abspath(os.path.dirname(__file__))
+        old_job_id = task_detail.get('old_job_id')
+        result_json_path = task_detail.get('result_json_path')
+
+        if old_job_id:
+            self.old_workdir = os.path.join(base_dir, 'static', 'files', old_job_id)
+            output_dir = os.path.join(self.old_workdir, 'output')
+            json_files = [f for f in os.listdir(output_dir) if f.endswith('_job.json')]
+            if not json_files:
+                raise FileNotFoundError(f"No result JSON found in {output_dir}")
+            self.old_result_json = os.path.join(output_dir, json_files[0])
+        elif result_json_path:
+            self.old_result_json = os.path.abspath(result_json_path)
+            # result JSON sits at <workdir>/output/<name>_job.json
+            self.old_workdir = os.path.dirname(os.path.dirname(self.old_result_json))
+        else:
+            raise ValueError("Either old_job_id or result_json_path must be provided in task_detail")
+
+        # Carry over submission details from the old job (filename, submission_type, submission_mode).
+        old_results_path = os.path.join(self.old_workdir, 'results.json')
+        old_submission_detail = {}
+        if os.path.exists(old_results_path):
+            with open(old_results_path) as f:
+                old_submission_detail = json.load(f).get('submission_detail', {})
+
+        for key in ('filename', 'submission_type', 'submission_mode'):
+            if not task_detail.get(key):
+                val = old_submission_detail.get(key)
+                if val:
+                    task_detail[key] = val
+
+        if not task_detail.get('filename'):
+            raise ValueError("No filename found in task_detail or old job's submission_detail")
+
+        super().__init__(task_detail, config=config, msg_queue=msg_queue)
+
+        self.postprocess_steps = postprocess_steps if postprocess_steps is not None else []
+        self.figure_ids = set(figure_ids) if figure_ids is not None else None
+        self.glycan_ids = set(glycan_ids) if glycan_ids is not None else None
+
+        for step in self.postprocess_steps:
+            step.set_context(**self._pipeline_config_kwargs())
+
+    # ----- overrides -----
+
+    def _validate_pipeline_name(self):
+        # ReprocessJob never calls process_pipeline(), so pipeline_name is unused.
+        return None
+
+    def extract_figures(self):
+        raise NotImplementedError("ReprocessJob uses reprocess_figures() instead of extract_figures()")
+
+    def process_file(self):
+        self.jobstate(False)
+        self.log_file.write(f"reprocess\n{self.old_result_json} --> {self.json_filepath}\n")
+        self._copy_input_files()
+        self.reprocess_figures()
+        self.jobstate(True)
+
+    def _copy_input_files(self):
+        '''Copy all files from the old job's input dir to the new job's input dir.'''
+        old_input_dir = os.path.join(self.old_workdir, 'input')
+        if not os.path.isdir(old_input_dir):
+            return
+        for fname in os.listdir(old_input_dir):
+            src = os.path.join(old_input_dir, fname)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(self.input_dir, fname))
+
+    # ----- image copying helpers -----
+
+    def _resolve_old_path(self, path):
+        if not path:
+            return None
+        if os.path.isabs(path):
+            return path
+        return os.path.join(self.old_workdir, path)
+
+    def _copy_to_dir(self, path, dest_dir):
+        '''Copy file to dest_dir. Returns new absolute path, or None if source missing.'''
+        old_abs = self._resolve_old_path(path)
+        if not old_abs or not os.path.isfile(old_abs):
+            return None
+        new_path = os.path.join(dest_dir, os.path.basename(old_abs))
+        shutil.copy2(old_abs, new_path)
+        return new_path
+
+    def _copy_figure_images(self, figure_semantics):
+        figures_dir = os.path.join(self.workdir, 'extracted_figures', 'figures')
+        annotated_dir = os.path.join(self.workdir, 'extracted_figures', 'annotated_figures')
+        self.create_directories(figures_dir, annotated_dir)
+
+        new_path = self._copy_to_dir(figure_semantics.get('image_path'), figures_dir)
+        if new_path:
+            figure_semantics.set('image_path', new_path)
+
+        new_ann = self._copy_to_dir(figure_semantics.get('annotated_image_path'), annotated_dir)
+        if new_ann:
+            figure_semantics.set('annotated_image_path', new_ann)
+
+    def _copy_glycan_images(self, figure_semantics):
+        copied_glymage = {}  # GID -> copied glymage path
+        for gly_semantics in figure_semantics.glycans():
+            new_image = self._copy_to_dir(gly_semantics.get('image_path'), self.images_dir)
+            if new_image:
+                gly_semantics.set('image_path', new_image)
+
+            new_extracted = self._copy_to_dir(gly_semantics.get('extracted_image_path'), self.extracted_images_dir)
+            if new_extracted:
+                gly_semantics.set('extracted_image_path', new_extracted)
+
+            # copy old glymage image as fallback; GlycanAPIProcessor overwrites on successful re-download
+            new_gly = self._copy_to_dir(gly_semantics.get('glyImage'), self.glymage_dir)
+            if new_gly:
+                gly_semantics.set('glyImage', new_gly)
+                copied_glymage[gly_semantics.get('GID')] = new_gly
+        return copied_glymage
+
+    def _remove_stale_glymage(self, figure_semantics, copied_glymage):
+        for gly_semantics in figure_semantics.glycans():
+            old_path = copied_glymage.get(gly_semantics.get('GID'))
+            if old_path is None:
+                continue
+            new_path = gly_semantics.get('glyImage')
+            if new_path != old_path and os.path.isfile(old_path):
+                os.remove(old_path)
+
+    def modify_glycans(self, figure_semantics):
+        all_glycans = list(figure_semantics.glycans())
+        target_glycan_ids = None
+        if self.figure_ids is not None or self.glycan_ids is not None:
+            target_glycan_ids = {
+                g.get('GID') for g in all_glycans
+                if self._is_in_scope(figure_semantics, g)
+            }
+
+        for step in self.postprocess_steps:
+            step.find_objects(figure_semantics, target_glycan_ids=target_glycan_ids)
+
+    def _is_in_scope(self, figure_semantics, glycan_semantics):
+        if self.figure_ids is None and self.glycan_ids is None:
+            return True
+        if self.figure_ids is not None and figure_semantics.get('image_count') in self.figure_ids:
+            return True
+        if self.glycan_ids is not None and glycan_semantics.get('GID') in self.glycan_ids:
+            return True
+        return False
+
+    # ----- main reprocess loop -----
+
+    def reprocess_figures(self):
+        with open(self.old_result_json) as f:
+            figures_data = json.load(f)
+
+        for figure_data in figures_data:
+            # TODO - think about, should all GlyImage images be updated or only the ones the need to be updated?
+            # it might seem wasteful to update all images, but might be useful to make sure we have the most updated
+            # images and other client API results?
+            figure_semantics = FigureSemantics.from_json_data(figure_data)
+            if figure_semantics is None:
+                continue
+
+            figure_semantics.set('job_id', self.id)
+
+            self._copy_figure_images(figure_semantics)
+            # Copy glymage images from old job_id to new job_id; keep a record of the images
+            copied_glymage = self._copy_glycan_images(figure_semantics)
+
+            self.modify_glycans(figure_semantics)
+
+            # after new glymage images are generated, remove the stale images that were copied over
+            # from the old job (the old images are copied over as a fallback mechanism)
+            self._remove_stale_glymage(figure_semantics, copied_glymage)
+
+            self.results.append(figure_semantics.tojson())
+

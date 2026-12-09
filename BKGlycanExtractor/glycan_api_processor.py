@@ -73,7 +73,7 @@ class GlycanAPIProcessor(Figure_Postprocessor):
 
     
     # post-process step - called once for each figure (handles glycans in batches)
-    def find_objects(self, figure_semantics):
+    def find_objects(self, figure_semantics, **kwargs):
         self.set_glycan_info(figure_semantics)
 
     def set_glycan_info(self, figure_semantics):
@@ -82,6 +82,8 @@ class GlycanAPIProcessor(Figure_Postprocessor):
         glymage_jobs = []
 
         for idx, glycan in enumerate(glycans):
+            for key in ('accession', 'WURCS', 'gnomeurl', 'linkexpl', 'glymage_error', 'glymage_status'):
+                glycan.unset(key)
             if glycan.has_glycan_errors():
                 glycan.unset('IUPAC')
             if not glycan.get('composition_str', ''):
