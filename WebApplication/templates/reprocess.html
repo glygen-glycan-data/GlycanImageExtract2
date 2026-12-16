@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+
+{% block head %}
+<style>
+  .option-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin: 16px 0;
+      justify-content: center;
+  }
+
+  .option-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      background: #fff;
+      border: 1px solid #ced4da;
+      border-radius: 6px;
+      padding: 8px 16px;
+      transition: all 0.2s;
+  }
+
+  .option-label:hover {
+      border-color: #6c757d;
+      background: #f0f0f0;
+  }
+
+  .option-label input[type=checkbox] {
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container-fluid d-flex flex-column">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb bg-white">
+            <li class="breadcrumb-item"><a href="{{urlprefix}}/">Home</a></li>
+            <li class="breadcrumb-item"><a href="{{urlprefix}}/result/{{job_id}}">Result</a></li>
+            <li class="breadcrumb-item active" aria-current="page">
+                {% if mode == 'reanalyze' %}Reanalyze{% else %}Reprocess Figure{% endif %}
+            </li>
+        </ol>
+    </nav>
+
+    <div class="upload-container">
+        <div class="card upload-card">
+            <div class="card-body">
+
+                {% if mode == 'figure' %}
+                <form method="POST" action="{{urlprefix}}/reprocess/{{job_id}}" class="page-form">
+                    <input type="hidden" name="figure" value="{{ figure }}">
+
+                    <div class="btn btn-secondary w-100 text-center" style="cursor:default; border-radius:6px 6px 0 0;">
+                        Reprocess Figure {{ figure }}
+                    </div>
+
+                    <div class="upload-area">
+                        <p class="text-muted mb-3">Select which annotation types to apply to the figure.</p>
+                        <div class="option-group">
+                            <label class="option-label">
+                                <input type="checkbox" name="annotate_core_fuc" checked> Core Fuc
+                            </label>
+                            <label class="option-label">
+                                <input type="checkbox" name="annotate_glcnac" checked> GlcNAc
+                            </label>
+                            <label class="option-label">
+                                <input type="checkbox" name="annotate_sialic" checked> Sialic Acid
+                            </label>
+                            <label class="option-label">
+                                <input type="checkbox" name="annotate_anomer" checked> Anomer
+                            </label>
+                        </div>
+                        <button type="submit" class="btn btn-secondary">Submit</button>
+                    </div>
+                </form>
+
+                {% elif mode == 'reanalyze' %}
+                <form method="POST" action="{{urlprefix}}/resubmit_file/{{job_id}}" class="page-form">
+
+                    <div class="btn btn-secondary w-100 text-center" style="cursor:default; border-radius:6px 6px 0 0;">
+                        Reanalyze Job
+                    </div>
+
+                    <div class="upload-area">
+                        <p class="text-muted mb-3">Select a pipeline to re-run the full extraction on the original file.</p>
+                        <select name="pipeline_name" class="form-control" style="max-width:400px; margin:0 auto; display:block;">
+                            <option value="">-- Default pipeline --</option>
+                            {% for p in pipelines %}
+                            <option value="{{ p }}">{{ p }}</option>
+                            {% endfor %}
+                        </select>
+                        <button type="submit" class="btn btn-secondary">Submit</button>
+                    </div>
+                </form>
+
+                {% endif %}
+
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

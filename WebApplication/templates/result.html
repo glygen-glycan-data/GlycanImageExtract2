@@ -414,7 +414,7 @@
                 TSV Results</a> | </span>`;
         }
 
-        resstr += "<span><a class='pill-link' href='{{urlprefix}}/resubmit_file/" + encodeURIComponent(list_id) + "'>Reanalyze</a> </span>";
+        resstr += "<span><a class='pill-link' href='{{urlprefix}}/reprocess/" + encodeURIComponent(list_id) + "?mode=reanalyze'>Reanalyze</a> </span>";
         
         resstr += "</h3>";
         
@@ -460,19 +460,39 @@
         // console.log(result_doc)
         // Header row (kept minimal)
         innerdiv += `<tr id="figure-${fig_id}" style='background-color:#7c7d7d;'>`;
-        innerdiv += `<th colspan='3' style='color:#ffffff; text-align:center'>`;
+        innerdiv += `<th colspan='3' style='color:#ffffff;'>`;
+        innerdiv += `<div style="display:flex; align-items:center; width:100%;">`;
+
+        // Left section: Prev
+        innerdiv += `<div style="flex:1; text-align:left;">`;
         if (fig_id > 0) {
-            innerdiv += `<div style="float: left"><A href='#figure-${fig_id-1}' style='text-decoration: none; color: white;'>Prev</A></div>`
+            innerdiv += `<a href='#figure-${fig_id-1}' style='text-decoration:none; color:white;'>Prev</a>`;
         }
-        if (fig_id < (figures.length-1)) {
-            innerdiv += `<div style="float: right"><A href='#figure-${fig_id+1}' style='text-decoration: none; color: white;'>Next</A></div>`
-        }
+        innerdiv += `</div>`;
+
+        // Center section: Figure label
+        innerdiv += `<div style="flex:1; text-align:center;">`;
         if (figure.figure_number != null && figure.figure_number !== '') {
             let label = (figure.figure_label || "Figure");
             label += (" " + figure.figure_number);
-            innerdiv += `<b><A href='#figure-${fig_id}' style='text-decoration: none; color: white;'>${label}</A></b>`;
+            innerdiv += `<b><a href='#figure-${fig_id}' style='text-decoration:none; color:white;'>${label}</a></b>`;
         }
-        innerdiv += `</th></tr>`;
+        innerdiv += `</div>`;
+
+        // Right section: Reprocess Figure + Next
+        innerdiv += `<div style="flex:1; display:flex; align-items:center; justify-content:flex-end; gap:2em;">`;
+        if (figure.image_count != null && figure.is_special_figure) {
+            innerdiv += `<a href='{{urlprefix}}/reprocess/${list_id}?mode=figure&figure=${figure.image_count}'
+                style='text-decoration:none; color:white; padding:2px 8px; background-color:#4c4848; border-radius:5px'>
+                Reprocess Figure
+            </a>`;
+        }
+        if (fig_id < (figures.length-1)) {
+            innerdiv += `<a href='#figure-${fig_id+1}' style='text-decoration:none; color:white;'>Next</a>`;
+        }
+        innerdiv += `</div>`;
+
+        innerdiv += `</div></th></tr>`;
 
         // Annotated figure block
         innerdiv += `
