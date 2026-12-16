@@ -240,19 +240,58 @@ class LinkGeometryHelper():
             return None
         return min(diagonals, key=lambda x: self._angular_distance(angle_deg, x[0]))[1]
 
+    # ----------- glycan structure helpers ----------------
+
+    @staticmethod
+    def _is_n_glycan(glycan, root_id, mono_map):
+        '''Returns True if this glycan has the N-glycan core structure:
+        GlcNAc(root) --> GlcNAc --> Man --> at least 2 Man children (man fork).'''
+        if mono_map[root_id].symbol() != 'GlcNAc':
+            return False
+        second_glcnac_id = None
+        for link in glycan.mono_links(root_id):
+            child_id = link.to_id()
+            if mono_map[child_id].symbol() != 'Fuc':
+                second_glcnac_id = child_id
+                break
+
+        if second_glcnac_id is None or mono_map[second_glcnac_id].symbol() != 'GlcNAc':
+            return False
+        
+        core_man_id = None
+        for link in glycan.mono_links(second_glcnac_id):
+            child_id = link.to_id()
+            if mono_map[child_id].symbol() == 'Man':
+                core_man_id = child_id
+                break
+
+        if core_man_id is None:
+            return False
+        
+        man_fork_count = sum(
+            1 for link in glycan.mono_links(core_man_id)
+            if mono_map[link.to_id()].symbol() == 'Man'
+        )
+        return man_fork_count >= 2
+
+    def _find_antenna_base(self, glycan, root_id):
+        '''Returns the ID of the first non-root mono with > 1 outgoing links (the branching Man),
+        or None if no such node exists.'''
+        for mid in glycan.iter_bfs(root_id):
+            if mid != root_id and len(glycan.mono_links(mid)) > 1:
+                return mid
+        return None
+
     # -----------Glycan classification methods----------------
     def _check_core_fuc(self, glycan, root_id, mono_map):
         angle_map = self._get_angle_map(glycan)
-        root_mono = mono_map.get(root_id)
-        if root_mono is None:
-            return False
         for link in glycan.mono_links(root_id):
             child_mono = mono_map.get(link.to_id())
             if child_mono is None or child_mono.symbol() != 'Fuc':
                 continue
             bond_angle = link.get('bond_angle')
             if bond_angle is None:
-                bond_angle = self._bond_angle(root_mono, child_mono)
+                continue
             carbon = self._nearest_carbon(bond_angle, angle_map)
             if carbon in (3, 6):
                 return True
@@ -260,7 +299,8 @@ class LinkGeometryHelper():
 
     @staticmethod
     def _is_special_carbon(symbol, carbon):
-        '''Returns True if this antenna mono + carbon combination is geometrically special.'''
+        '''Returns True if this antenna mono + carbon combination is geometrically special.
+        NeuAc/NeuGc should only be tested at terminal nodes; function callers enforce that constraint.'''
         if symbol == 'GlcNAc':
             return carbon in (2, 8)
         if symbol in ('NeuAc', 'NeuGc'):
@@ -268,41 +308,49 @@ class LinkGeometryHelper():
         return False
 
     def _check_antenna(self, glycan, root_id, mono_map):
+        '''Returns a set of reason keywords documenting if there are any special links in the antenna
+        Possible keywords: 'antenna_glcnac', 'terminal_sialic'.'''
         angle_map = self._get_angle_map(glycan)
-        antenna_base_id = None
-        for mid in glycan.iter_bfs(root_id):
-            if mid != root_id and len(glycan.mono_links(mid)) > 1:
-                antenna_base_id = mid
-                break
+        antenna_base_id = self._find_antenna_base(glycan, root_id)
         if antenna_base_id is None:
-            return False
+            return set()
+        reasons = set()
         queue = deque([antenna_base_id])
         visited = {root_id, antenna_base_id}
         while queue:
             parent_id = queue.popleft()
-            parent_mono = mono_map.get(parent_id)
             for link in glycan.mono_links(parent_id):
                 child_id = link.to_id()
                 if child_id in visited:
                     continue
                 visited.add(child_id)
-                child_mono = mono_map.get(child_id)
-                if parent_mono is not None and child_mono is not None:
-                    bond_angle = link.get('bond_angle')
-                    if bond_angle is None:
-                        bond_angle = self._bond_angle(parent_mono, child_mono)
-                    carbon = self._nearest_carbon(bond_angle, angle_map)
-                    if carbon is not None and self._is_special_carbon(child_mono.symbol(), carbon):
-                        return True
                 queue.append(child_id)
-        return False
+                child_mono = mono_map.get(child_id)
+                if child_mono is None:
+                    continue
+                child_symbol = child_mono.symbol()
+                # NeuAc/NeuGc only qualify as special when terminal (no further children)
+                if child_symbol in ('NeuAc', 'NeuGc') and glycan.mono_links(child_id):
+                    continue
+                bond_angle = link.get('bond_angle')
+                if bond_angle is None:
+                    continue
+                carbon = self._nearest_carbon(bond_angle, angle_map)
+                if carbon is not None:
+                    if child_symbol == 'GlcNAc' and carbon in (2, 8):
+                        reasons.add('antenna_glcnac')
+                    elif child_symbol in ('NeuAc', 'NeuGc') and carbon in (3, 6):
+                        reasons.add('terminal_sialic')
+        return reasons
 
     def _classify_glycan(self, glycan, root_id, mono_map):
+        '''Returns a list of reason keywords explaining why the glycan is special.
+        An empty list means standard. Possible keywords: 'core_fuc', 'antenna_glcnac', 'terminal_sialic'.'''
+        reasons = []
         if self._check_core_fuc(glycan, root_id, mono_map):
-            return 'special'
-        if self._check_antenna(glycan, root_id, mono_map):
-            return 'special'
-        return 'standard'
+            reasons.append('core_fuc')
+        reasons.extend(sorted(self._check_antenna(glycan, root_id, mono_map)))
+        return reasons
 
 class GlycanAnnotationFilter(GlycanModifierFilter):
     '''
@@ -359,38 +407,66 @@ class GlycanAnnotationFilter(GlycanModifierFilter):
         return None
 
     def _annotate_special_links(self, glycan, root_id, mono_map, angle_map):
-        '''Annotate only special links. Reads bond_angle from the link when
-        available (stored by generate_iupac), falls back to computing on the fly.'''
-        for parent_mono in glycan.monos():
-            parent_id = parent_mono.id()
-            for link in parent_mono.links():
+        '''Annotate only special links:
+          - Core Fuc: direct children of root only.
+          - GlcNAc/NeuAc/NeuGc: antenna subtree only (after the branching Man).
+          - NeuAc/NeuGc: additionally restricted to terminal nodes (no children).
+        Skips any link where bond_angle is not stored on the directed link.'''
+        # --- Core Fuc (direct root children only) ---
+        if self.annotate_core_fuc:
+            for link in glycan.mono_links(root_id):
                 child_mono = mono_map.get(link.to_id())
-                if child_mono is None:
+                if child_mono is None or child_mono.symbol() != 'Fuc':
                     continue
                 bond_angle = link.get('bond_angle')
                 if bond_angle is None:
-                    bond_angle = self._geometry._bond_angle(parent_mono, child_mono)
-                carbon = self._geometry._nearest_carbon(bond_angle, angle_map)
-                if not self._is_special_link_by_carbon(parent_id, root_id, child_mono.symbol(), carbon):
                     continue
-                if carbon is not None:
+                carbon = self._geometry._nearest_carbon(bond_angle, angle_map)
+                if carbon in (3, 6):
                     link.set('parent_bond', carbon)
+                    if self.annotate_anomer:
+                        child_mono.set('anomer', 'a')
+        # --- Antenna: GlcNAc and sialic acid (NeuAc/NeuGc at terminals only) ---
+        antenna_base_id = self._geometry._find_antenna_base(glycan, root_id)
+        if antenna_base_id is None:
+            return
+        queue = deque([antenna_base_id])
+        visited = {root_id, antenna_base_id}
+        while queue:
+            parent_id = queue.popleft()
+            for link in glycan.mono_links(parent_id):
+                child_id = link.to_id()
+                if child_id in visited:
+                    continue
+                visited.add(child_id)
+                queue.append(child_id)
+                child_mono = mono_map.get(child_id)
+                if child_mono is None:
+                    continue
+                child_symbol = child_mono.symbol()
+                # NeuAc/NeuGc only qualify when terminal (last element of the arm)
+                if child_symbol in ('NeuAc', 'NeuGc') and glycan.mono_links(child_id):
+                    continue
+                bond_angle = link.get('bond_angle')
+                if bond_angle is None:
+                    continue
+                carbon = self._geometry._nearest_carbon(bond_angle, angle_map)
+                if not self._is_special_link_by_carbon(parent_id, root_id, child_symbol, carbon):
+                    continue
+                link.set('parent_bond', carbon)
                 if self.annotate_anomer:
-                    anomer = self._special_anomer(child_mono.symbol())
+                    anomer = self._special_anomer(child_symbol)
                     if anomer is not None:
                         child_mono.set('anomer', anomer)
 
     # ---All-links annotation helpers (used by special_only=False path) - if everything needs an annotation in the future---
 
-    def _assign_carbon_from_bond_angles(self, glycan, mono_map, angle_map):
+    def _assign_carbon_from_bond_angles(self, glycan, angle_map):
         for parent_mono in glycan.monos():
             for link in parent_mono.links():
-                child_mono = mono_map.get(link.to_id())
-                if child_mono is None:
-                    continue
                 bond_angle = link.get('bond_angle')
                 if bond_angle is None:
-                    bond_angle = self._geometry._bond_angle(parent_mono, child_mono)
+                    continue
                 carbon = self._geometry._nearest_carbon(bond_angle, angle_map)
                 if carbon is not None:
                     link.set('parent_bond', carbon)
@@ -414,11 +490,17 @@ class GlycanAnnotationFilter(GlycanModifierFilter):
                 if desc_mono.symbol() in ('Man', 'NeuAc', 'NeuGc'):
                     desc_mono.set('anomer', 'a')
 
-    # Handles annotations for each glycan based on helper methods from this class 
+    # Handles annotations for each glycan based on helper methods from this class
     def _annotate_glycans(self, glycans):
-        '''Annotate a list of glycans according to current flags.'''
+        '''Annotate a list of glycans according to current flags.
+        Relies on GlycanClassifier having already set glycan_type; skips unclassified glycans.'''
         for glycan in glycans:
             if glycan.has_glycan_errors() or not glycan.get('IUPAC') or not glycan.has_root():
+                continue
+            glycan_type = glycan.get('glycan_type')
+            if glycan_type is None:
+                continue
+            if self.special_only and glycan_type != 'special':
                 continue
             root_id = glycan.root().mono_id()
             mono_map = {m.id(): m for m in glycan.monos()}
@@ -426,7 +508,7 @@ class GlycanAnnotationFilter(GlycanModifierFilter):
             if self.special_only:
                 self._annotate_special_links(glycan, root_id, mono_map, angle_map)
             else:
-                self._assign_carbon_from_bond_angles(glycan, mono_map, angle_map)
+                self._assign_carbon_from_bond_angles(glycan, angle_map)
                 if self.annotate_anomer:
                     self._assign_anomers(glycan, root_id, mono_map)
             self.recompute_iupac(glycan)
@@ -458,29 +540,67 @@ class GlycanClassifier(Figure_Postprocessor):
     Per-glycan: glycan.set('glycan_type', 'special' or 'standard')
     Per-figure: figure_semantics.set('special_glycan_count', N)
                 figure_semantics.set('standard_glycan_count', M)
+
+    special_glycan_cutoff - if no. of glycans in the figure are above the cutoff, then consider the
+    figure as special, or if total_glycan < cutoff and special >= standard -->special figure
     '''
 
-    def __init__(self, max_angle_distance=22.5, **kwargs):
+    def __init__(self, max_angle_distance=22.5, special_glycan_cutoff=5, **kwargs):
         super().__init__(**kwargs)
         self._geometry = LinkGeometryHelper(max_angle_distance=max_angle_distance)
+        self._special_glycan_cutoff = int(Config.get_param(
+            'special_glycan_cutoff', Config.INT, kwargs, {'special_glycan_cutoff': special_glycan_cutoff}
+        ))
 
     def find_objects(self, figure_semantics, **kwargs):
         special = 0
-        standard = 0
-        for glycan in figure_semantics.glycans():
+        all_glycans = list(figure_semantics.glycans())
+        
+        # records the count of special links among all glycan collectively.
+        # Note: a glycan might have more than one special link, so the counts below
+        # are inflated and their total >= total glycans.
+        reason_counts = {'core_fuc': 0, 'antenna_glcnac': 0, 'terminal_sialic': 0}
+        for glycan in all_glycans:
+            # if errors or IUPAC couldnt be computed - glycan is considered standard
             if glycan.has_glycan_errors() or not glycan.get('IUPAC') or not glycan.has_root():
+                glycan.set('glycan_type', 'standard')
                 continue
+
             root_id = glycan.root().mono_id()
             mono_map = {m.id(): m for m in glycan.monos()}
-            glycan_type = self._geometry._classify_glycan(glycan, root_id, mono_map)
-            glycan.set('glycan_type', glycan_type)
-            if glycan_type == 'special':
+            # Validate that it is a N-glycan before checking for special link cases
+            if not LinkGeometryHelper._is_n_glycan(glycan, root_id, mono_map):
+                glycan.set('glycan_type', 'standard')
+                continue
+
+            # For special glycan, record a list of reasons for why the glycan is special and add it to
+            # the semantics...eg. [core_fuc, antenna_glcnac, terminal_sialic]
+            reasons = self._geometry._classify_glycan(glycan, root_id, mono_map)
+            if reasons:
+                glycan.set('glycan_type', 'special')
+                glycan.set('glycan_type_info', reasons)
                 special += 1
+                for r in reasons:
+                    reason_counts[r] += 1
             else:
-                standard += 1
-        if special or standard:
+                glycan.set('glycan_type', 'standard')
+        total = len(all_glycans)
+        standard = total - special
+        if total:
             figure_semantics.set('special_glycan_count', special)
             figure_semantics.set('standard_glycan_count', standard)
+            figure_semantics.set('core_fuc_count', reason_counts['core_fuc'])
+            figure_semantics.set('antenna_glcnac_count', reason_counts['antenna_glcnac'])
+            figure_semantics.set('terminal_sialic_count', reason_counts['terminal_sialic'])
+
+            # boolean to mark the entire figure as special or not.
+            # if no. of glycans in the figure are above the cutoff, then consider the
+            # figure as special, or if total_glycan < cutoff and special >= standard --> special figure
+            is_special = (special >= self._special_glycan_cutoff or
+                          (total < self._special_glycan_cutoff and special > 0 and special >= standard))
+        else:
+            is_special = False
+        figure_semantics.set('is_special_figure', is_special)
 
 class GlycanAnnotation(Figure_Postprocessor):
     def __init__(self, annotate_core_fuc = True, annotate_glcnac = True, annotate_sialic = True,

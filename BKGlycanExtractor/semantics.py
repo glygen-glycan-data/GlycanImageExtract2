@@ -1161,7 +1161,7 @@ class GlycanSemantics(ImageSemantics):
                 vxy_i = adjxy[i]
                 abs_dx = vxy_i[0] - uxy[0]
                 abs_dy = vxy_i[1] - uxy[1]
-                link.set('bond_angle', math.degrees(math.atan2(-abs_dy, abs_dx)) % 360)
+                link.set('bond_angle', round(math.degrees(math.atan2(-abs_dy, abs_dx)) % 360))
             branch_iupac = []
             self.generate_iupac(branch_iupac, adj, visited, u, v)  # Recurse for each child
 

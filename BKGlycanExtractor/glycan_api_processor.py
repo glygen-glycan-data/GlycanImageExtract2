@@ -74,14 +74,16 @@ class GlycanAPIProcessor(Figure_Postprocessor):
     
     # post-process step - called once for each figure (handles glycans in batches)
     def find_objects(self, figure_semantics, **kwargs):
-        self.set_glycan_info(figure_semantics)
+        self.set_glycan_info(figure_semantics, target_glycan_ids=kwargs.get('target_glycan_ids'))
 
-    def set_glycan_info(self, figure_semantics):
+    def set_glycan_info(self, figure_semantics, target_glycan_ids=None):
         glycans = list(figure_semantics.glycans())
         glylookup_seqs = []
         glymage_jobs = []
 
         for idx, glycan in enumerate(glycans):
+            if target_glycan_ids is not None and glycan.get('GID') not in target_glycan_ids:
+                continue
             for key in ('accession', 'WURCS', 'gnomeurl', 'linkexpl', 'glymage_error', 'glymage_status'):
                 glycan.unset(key)
             if glycan.has_glycan_errors():
