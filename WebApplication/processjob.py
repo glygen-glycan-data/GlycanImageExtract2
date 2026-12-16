@@ -10,6 +10,8 @@ from BKGlycanExtractor import STANDARD_DPI, PDFHandler, PDFXRefImageFilter, PDFI
 from BKGlycanExtractor import PDFCreator
 from BKGlycanExtractor import PMCData, PMCTarFile, PMCFiles
 from BKGlycanExtractor.semantics import FigureSemantics
+from BKGlycanExtractor.glycansemantics import GlycanAnnotation
+from BKGlycanExtractor import GlycanAPIProcessor
 
 import numpy as np
 from shutil import copyfile
@@ -670,12 +672,33 @@ class ReprocessJob(MultiImageJob):
 
         super().__init__(task_detail, config=config, msg_queue=msg_queue)
 
-        self.postprocess_steps = postprocess_steps if postprocess_steps is not None else []
-        self.figure_ids = set(figure_ids) if figure_ids is not None else None
-        self.glycan_ids = set(glycan_ids) if glycan_ids is not None else None
+        _figure_ids = figure_ids if figure_ids is not None else self.task_detail.get('_figure_ids')
+        _glycan_ids = glycan_ids if glycan_ids is not None else self.task_detail.get('_glycan_ids')
+        self.figure_ids = set(_figure_ids) if _figure_ids is not None else None
+        self.glycan_ids = set(_glycan_ids) if _glycan_ids is not None else None
+
+        self.postprocess_steps = postprocess_steps if postprocess_steps is not None else self._build_postprocess_steps()
 
         for step in self.postprocess_steps:
             step.set_context(**self._pipeline_config_kwargs())
+
+    # ----- postprocess step builder (webapp path) -----
+
+    def _build_postprocess_steps(self):
+        '''Build postprocess_steps from _-prefixed task_detail keys (webapp/API path).
+        CMD (reprocess_glycan.py) passes steps explicitly; this is only called when postprocess_steps=None.'''
+        td = self.task_detail
+        any_category = td.get('_annotate_core_fuc') or td.get('_annotate_glcnac') or td.get('_annotate_sialic')
+        return [
+            GlycanAnnotation(
+                annotate_anomer=td.get('_annotate_anomer', False),
+                max_angle_distance=td.get('_max_angle_distance', 22.5),
+                annotate_core_fuc=td.get('_annotate_core_fuc', True) if any_category else True,
+                annotate_glcnac=td.get('_annotate_glcnac', True)   if any_category else True,
+                annotate_sialic=td.get('_annotate_sialic', True)   if any_category else True,
+            ),
+            GlycanAPIProcessor(display='extended'),
+        ]
 
     # ----- overrides -----
 
@@ -688,6 +711,7 @@ class ReprocessJob(MultiImageJob):
 
     def process_file(self):
         self.jobstate(False)
+        self.update_state(APIFramework.RUNNING)
         self.log_file.write(f"reprocess\n{self.old_result_json} --> {self.json_filepath}\n")
         self._copy_input_files()
         self.reprocess_figures()
@@ -735,7 +759,6 @@ class ReprocessJob(MultiImageJob):
             figure_semantics.set('annotated_image_path', new_ann)
 
     def _copy_glycan_images(self, figure_semantics):
-        copied_glymage = {}  # GID -> copied glymage path
         for gly_semantics in figure_semantics.glycans():
             new_image = self._copy_to_dir(gly_semantics.get('image_path'), self.images_dir)
             if new_image:
@@ -745,21 +768,12 @@ class ReprocessJob(MultiImageJob):
             if new_extracted:
                 gly_semantics.set('extracted_image_path', new_extracted)
 
-            # copy old glymage image as fallback; GlycanAPIProcessor overwrites on successful re-download
-            new_gly = self._copy_to_dir(gly_semantics.get('glyImage'), self.glymage_dir)
-            if new_gly:
-                gly_semantics.set('glyImage', new_gly)
-                copied_glymage[gly_semantics.get('GID')] = new_gly
-        return copied_glymage
-
-    def _remove_stale_glymage(self, figure_semantics, copied_glymage):
-        for gly_semantics in figure_semantics.glycans():
-            old_path = copied_glymage.get(gly_semantics.get('GID'))
-            if old_path is None:
-                continue
-            new_path = gly_semantics.get('glyImage')
-            if new_path != old_path and os.path.isfile(old_path):
-                os.remove(old_path)
+            # Use Glymage API only on the figure (glycan in the figure) which is being reprocessed, for
+            # the rest copy over the same glycan glymage images from the old job
+            if not self._is_in_scope(figure_semantics, gly_semantics):
+                new_gly = self._copy_to_dir(gly_semantics.get('glyImage'), self.glymage_dir)
+                if new_gly:
+                    gly_semantics.set('glyImage', new_gly)
 
     def modify_glycans(self, figure_semantics):
         all_glycans = list(figure_semantics.glycans())
@@ -788,25 +802,24 @@ class ReprocessJob(MultiImageJob):
         with open(self.old_result_json) as f:
             figures_data = json.load(f)
 
-        for figure_data in figures_data:
-            # TODO - think about, should all GlyImage images be updated or only the ones the need to be updated?
-            # it might seem wasteful to update all images, but might be useful to make sure we have the most updated
-            # images and other client API results?
+        total = len(figures_data)
+        for i, figure_data in enumerate(figures_data, start=1):
             figure_semantics = FigureSemantics.from_json_data(figure_data)
             if figure_semantics is None:
                 continue
 
+            fig_num = figure_semantics.get('image_count') or i
+            nglycan = len(list(figure_semantics.glycans()))
+            self.update_status(f"Reprocessing figure {fig_num}, {nglycan} glycan(s)")
+
             figure_semantics.set('job_id', self.id)
 
             self._copy_figure_images(figure_semantics)
-            # Copy glymage images from old job_id to new job_id; keep a record of the images
-            copied_glymage = self._copy_glycan_images(figure_semantics)
+            # Copy glycan images; glymage is only copied for out-of-scope glycans.
+            # In-scope glycans get a fresh glymage download from GlycanAPIProcessor.
+            self._copy_glycan_images(figure_semantics)
 
             self.modify_glycans(figure_semantics)
-
-            # after new glymage images are generated, remove the stale images that were copied over
-            # from the old job (the old images are copied over as a fallback mechanism)
-            self._remove_stale_glymage(figure_semantics, copied_glymage)
 
             self.results.append(figure_semantics.tojson())
 
