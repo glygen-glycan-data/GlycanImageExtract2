@@ -184,6 +184,8 @@ class GlycanOrientationFilter(GlycanModifierFilter):
                             # and call self.recompute_iupac(glycan) to 
                             # update all derived results.
                             glycan.set('orientation',maxor)
+        return glycans, []
+
 class LinkGeometryHelper():
     '''
     Shared geometry helper for bond-angle-to-carbon mapping and glycan classification.

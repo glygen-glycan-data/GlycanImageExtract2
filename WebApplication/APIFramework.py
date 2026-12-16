@@ -405,6 +405,23 @@ class APIFramework:
             if tid in self.task_list:
                 self.task_list.remove(tid)
 
+    def _enqueue_task(self, task_detail, sessionid):
+        status = {
+            'id': task_detail['id'],
+            'task_index': self.get_next_task_index(),
+            'submission_detail': task_detail,
+            'finished': False,
+            'state': self.QUEUED,
+            'status': '',
+            'submit_time': time.time(),
+            'sessionid': sessionid,
+            'result': {},
+        }
+        self.task_queue.put(task_detail)
+        self.result_cache[task_detail['id']] = status
+        self.add_to_task_lists(task_detail['id'], sessionid, status['submit_time'])
+        return status
+
     # TODO this method is similar to upload_file - probably should collapse these methods into one
     def submit(self):
         if flask.request.method in ['GET', 'POST']:
@@ -429,24 +446,8 @@ class APIFramework:
 
             res.append(copy.deepcopy(task_detail))
             list_id = task_detail["id"]
-            status = {
-                "id": list_id,
-                "task_index": self.get_next_task_index(),
-                "submission_detail": task_detail,
-                "finished": False,
-                "state": self.QUEUED,
-                "status": "",
-                "submit_time": time.time(),
-                "sessionid": sessionid,
-                "result": {}
-            }
-
-            if list_id in self.result_cache:
-                pass
-            else:
-                self.task_queue.put(task_detail)
-                self.result_cache[list_id] = status
-                self.add_to_task_lists(list_id, sessionid, status['submit_time'])
+            if list_id not in self.result_cache:
+                self._enqueue_task(task_detail, sessionid)
             self.output(1, "Job received by API: %s" % (task_detail))
 
         return flask.jsonify(res)

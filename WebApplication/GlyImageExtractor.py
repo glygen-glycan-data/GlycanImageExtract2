@@ -16,6 +16,7 @@ from APIFramework import APIFramework, APIErrorBase, APIParameterError, APIDataE
 from processjob import MultiImageJob
 from BKGlycanExtractor import PMCData, PMCTarFile, PMCFiles
 from BKGlycanExtractor import annotate_from_webapp
+from BKGlycanExtractor.glycanannotator import Config_Manager
 
 from shutil import copyfile
 
@@ -526,7 +527,8 @@ class GlyImageExtractor(APIFramework):
         # make the method flexible to use result_cache is json is not avaibale??
         # Note: currently annotate_results uses the json dict written on disk for details
         # if you want to use this feature before the json files are written, the the result_cache will have to be accessed
-        if processor in ("PDFJob", "PMIDSyntheticPDFJob", "SimpleImageSyntheticPDFJob", "SingleImageSyntheticPDFJob", "ReprocessJob"):
+        if processor in ("PDFJob", "PMIDSyntheticPDFJob", "SimpleImageSyntheticPDFJob",
+                         "SingleImageSyntheticPDFJob", "ReprocessJob"):
             self.annotate_results(resultid=resid)
 
     document_metadata_keys = [
@@ -556,6 +558,11 @@ class GlyImageExtractor(APIFramework):
             cleaned_key = key.lstrip('_')
             if cleaned_key in result and result[cleaned_key] is not None:
                 p[key] = result[cleaned_key]
+
+        pipeline_name = (flask.request.form.get('pipeline_name') or
+                         flask.request.args.get('pipeline_name'))
+        if pipeline_name:
+            p['pipeline_name'] = pipeline_name
 
         return p
 
@@ -614,12 +621,77 @@ class GlyImageExtractor(APIFramework):
         print("Status: OK, ResultID: %s, GlycanID: %s, UpVotes: %s, DownVotes: %s, Note: %s."%(resultid,glycanid,glycan.get('upvotes',0),glycan.get('downvotes',0),glycan.get('note',"")),file=sys.stderr)
         return flask.jsonify(dict(status="OK",resultid=resultid,glycanid=glycanid,upvotes=glycan.get('upvotes',0),downvotes=glycan.get('downvotes',0),note=glycan.get('note',"")))
 
+    def reprocess(self, job_id):
+        # GET REQUEST
+        if flask.request.method == 'GET':
+            # Load old job's submission_type to filter compatible pipelines.
+            old_result = self.get_result(job_id)
+            submission_type = old_result.get('submission_detail', {}).get('submission_type')
+
+            _pipeline_prefix = {
+                'Manuscript':          'MultipleGlycanImage-YOLOFinders',
+                'Multi-Glycan Image':  'MultipleGlycanImage-YOLOFinders',
+                'Simple Glycan Image': 'SingleGlycanImage-YOLOFinders',
+            }
+            allowed_prefix = _pipeline_prefix.get(submission_type)
+
+            pipelines = [p for p in Config_Manager().list_pipelines() if allowed_prefix and p.startswith(allowed_prefix)]
+
+            mode = flask.request.args.get('mode', 'figure')
+            figure = flask.request.args.get('figure')
+
+            kwargs = dict(**self._template_render_kwargs)
+
+            # TODO - the list of pipeline names provided to the frontend should have better user friendly names
+            return flask.render_template(
+                'reprocess.html',
+                job_id=job_id,
+                mode=mode,
+                figure=figure,
+                pipelines=pipelines,
+                **kwargs
+            )
+
+        # POST REQUEST: ReprocessJob for the figure mode
+        p = flask.request.form
+
+        figure_id = p.get('figure')
+        figure_ids = [int(figure_id)] if figure_id is not None else None
+
+        # Read submission metadata so the new job inherits filename/type/mode from the old one.
+        old_submission_detail = self.get_result(job_id).get('submission_detail', {})
+        
+        # Note: even though there are additional parameters in the task_detail, the keywords that start
+        # with an underscore are removed before the final json is created...
+        annotation_flags = {f'_annotate_{k}': f'annotate_{k}' in p
+                            for k in ('anomer', 'core_fuc', 'glcnac', 'sialic')}
+        task_detail = {
+            'processor': 'ReprocessJob',
+            'old_job_id': job_id,
+            '_figure_ids': figure_ids,
+            '_max_angle_distance': 22.5,
+            **annotation_flags,
+        }
+        
+        for key in ('filename', 'submission_type', 'submission_mode'):
+            val = old_submission_detail.get(key)
+            if val:
+                task_detail[key] = val
+
+        task_detail['id'] = self.makeid(None, random=True, length=10)
+
+        sessionid = self.get_session()
+        self._enqueue_task(task_detail, sessionid)
+
+        return flask.redirect(self._prefix + '/jobs')
+
     def load_route(self):
         super().load_route()
 
         self._flask_app.add_url_rule("/mark", "mark", self.mark, methods=["GET", "POST"])
         self._flask_app.add_url_rule("/annotate_results/<resultid>", "annotate_results", self.annotate_results, methods=["GET", "POST"])
         self._flask_app.add_url_rule("/pmid/<pmid>", "validate_pmid", self.validate_pmid, methods=["GET", "POST"])
+        self._flask_app.add_url_rule("/reprocess/<job_id>", "reprocess", self.reprocess, methods=["GET", "POST"])
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
