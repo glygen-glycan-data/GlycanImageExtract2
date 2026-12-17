@@ -542,26 +542,16 @@ class GlycanClassifier(Figure_Postprocessor):
     Per-glycan: glycan.set('glycan_type', 'special' or 'standard')
     Per-figure: figure_semantics.set('special_glycan_count', N)
                 figure_semantics.set('standard_glycan_count', M)
-
-    special_glycan_cutoff - if no. of glycans in the figure are above the cutoff, then consider the
-    figure as special, or if total_glycan < cutoff and special >= standard -->special figure
     '''
 
-    def __init__(self, max_angle_distance=22.5, special_glycan_cutoff=5, **kwargs):
+    def __init__(self, max_angle_distance=22.5, **kwargs):
         super().__init__(**kwargs)
         self._geometry = LinkGeometryHelper(max_angle_distance=max_angle_distance)
-        self._special_glycan_cutoff = int(Config.get_param(
-            'special_glycan_cutoff', Config.INT, kwargs, {'special_glycan_cutoff': special_glycan_cutoff}
-        ))
 
     def find_objects(self, figure_semantics, **kwargs):
         special = 0
         all_glycans = list(figure_semantics.glycans())
         
-        # records the count of special links among all glycan collectively.
-        # Note: a glycan might have more than one special link, so the counts below
-        # are inflated and their total >= total glycans.
-        reason_counts = {'core_fuc': 0, 'antenna_glcnac': 0, 'terminal_sialic': 0}
         for glycan in all_glycans:
             # if errors or IUPAC couldnt be computed - glycan is considered standard
             if glycan.has_glycan_errors() or not glycan.get('IUPAC') or not glycan.has_root():
@@ -582,8 +572,6 @@ class GlycanClassifier(Figure_Postprocessor):
                 glycan.set('glycan_type', 'special')
                 glycan.set('glycan_type_info', reasons)
                 special += 1
-                for r in reasons:
-                    reason_counts[r] += 1
             else:
                 glycan.set('glycan_type', 'standard')
         total = len(all_glycans)
@@ -591,18 +579,6 @@ class GlycanClassifier(Figure_Postprocessor):
         if total:
             figure_semantics.set('special_glycan_count', special)
             figure_semantics.set('standard_glycan_count', standard)
-            figure_semantics.set('core_fuc_count', reason_counts['core_fuc'])
-            figure_semantics.set('antenna_glcnac_count', reason_counts['antenna_glcnac'])
-            figure_semantics.set('terminal_sialic_count', reason_counts['terminal_sialic'])
-
-            # boolean to mark the entire figure as special or not.
-            # if no. of glycans in the figure are above the cutoff, then consider the
-            # figure as special, or if total_glycan < cutoff and special >= standard --> special figure
-            is_special = (special >= self._special_glycan_cutoff or
-                          (total < self._special_glycan_cutoff and special > 0 and special >= standard))
-        else:
-            is_special = False
-        figure_semantics.set('is_special_figure', is_special)
 
 class GlycanAnnotation(Figure_Postprocessor):
     def __init__(self, annotate_core_fuc = True, annotate_glcnac = True, annotate_sialic = True,

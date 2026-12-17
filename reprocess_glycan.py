@@ -6,8 +6,6 @@ Scoping (which glycans are processed) — one of these is required:
     --figure-num 1 3        reprocess figures 1 and 3 (by image_count)
     --glycan-id G1.1 G3.5  reprocess only those specific glycan GIDs
     (Flags can be combined: union of all matching figures/glycans.)
-
-    --special-glycan-cutoff:   N --> reprocess figures where special_glycan_count >= N
     GlycanAPIProcessor always runs on all glycans regardless of scope.
 
 Annotation mode (what gets annotated):
@@ -37,10 +35,9 @@ Usage examples:
     python reprocess_glycan.py --job-id <id> --annotate-sialic --annotate-anomer
     python reprocess_glycan.py --job-id <id> --annotate-core-fuc --annotate-sialic
     python reprocess_glycan.py --job-id <id> --max-angle-distance 35
-    python reprocess_glycan.py --job-id <id> --special-cutoff 3
 '''
 
-import argparse, os, configparser, json
+import argparse, json, os, configparser
 
 from BKGlycanExtractor import GlycanAPIProcessor
 from BKGlycanExtractor.glycansemantics import GlycanAnnotation
@@ -104,9 +101,6 @@ def main():
     parser.add_argument('--glycan-id', nargs='+', metavar='GID',
                         help='Reprocess only these glycan GIDs (e.g. --glycan-id G1.1 G3.5). '
                              'GlycanAPIProcessor still runs on all glycans.')
-    parser.add_argument('--special-glycan-cutoff', type=int, metavar='N',
-                        help='Reprocess only figures where special_glycan_count >= N '
-                             '(selects figures by their stored is_special_figure threshold).')
 
     # --- annotation mode ---
     parser.add_argument('--annotate-anomer', action='store_true',
@@ -132,8 +126,8 @@ def main():
     if not args.job_id and not args.result_json:
         parser.error('Either --job-id or --result-json is required.')
 
-    if not args.figure_num and not args.glycan_id and args.special_glycan_cutoff is None:
-        parser.error('One of --figure-num, --glycan-id, or --special-cutoff is required.')
+    if not args.figure_num and not args.glycan_id:
+        parser.error('One of --figure-num or --glycan-id is required.')
 
     # If any category flag is specified, only those categories are active.
     # If none are specified, all three are active (default behaviour).
@@ -149,26 +143,6 @@ def main():
         task_detail['result_json_path'] = args.result_json
 
     figure_nums = list(args.figure_num) if args.figure_num else []
-    if args.special_glycan_cutoff is not None:
-        result_json_path = args.result_json
-        if not result_json_path and args.job_id:
-            base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'WebApplication')
-            old_workdir = os.path.join(base_dir, 'static', 'files', args.job_id)
-            output_dir = os.path.join(old_workdir, 'output')
-            json_files = [f for f in os.listdir(output_dir) if f.endswith('_job.json')]
-            if not json_files:
-                parser.error(f'No result JSON found in {output_dir}')
-            result_json_path = os.path.join(output_dir, json_files[0])
-        with open(result_json_path) as f:
-            old_data = json.load(f)
-        for fig in old_data.get('result', {}).get('figures', []):
-            if fig.get('special_glycan_count', 0) >= args.special_glycan_cutoff:
-                fig_num = fig.get('image_count')
-                if fig_num is not None and fig_num not in figure_nums:
-                    figure_nums.append(fig_num)
-        if not figure_nums and not args.glycan_id:
-            print(f'No figures found with special_glycan_count >= {args.special_glycan_cutoff}')
-            return
 
     job = ReprocessJob(
         task_detail,
@@ -183,7 +157,7 @@ def main():
             ),
             GlycanAPIProcessor(display='extended'),
         ],
-        figure_ids=figure_nums if figure_nums else args.figure_num,
+        figure_ids=figure_nums or None,
         glycan_ids=args.glycan_id,
     )
     print(f"New job ID: {job.id}")

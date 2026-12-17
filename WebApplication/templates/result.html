@@ -481,7 +481,7 @@
 
         // Right section: Reprocess Figure + Next
         innerdiv += `<div style="flex:1; display:flex; align-items:center; justify-content:flex-end; gap:2em;">`;
-        if (figure.image_count != null && figure.is_special_figure) {
+        if (figure.image_count != null && figure.special_glycan_count > 0) {
             innerdiv += `<a href='{{urlprefix}}/reprocess/${list_id}?mode=figure&figure=${figure.image_count}'
                 style='text-decoration:none; color:white; padding:2px 8px; background-color:#4c4848; border-radius:5px'>
                 Reprocess Figure
